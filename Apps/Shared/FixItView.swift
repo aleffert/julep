@@ -7,10 +7,10 @@ struct OfferedFix: Identifiable {
     let diagnostic: Diagnostic
     /// The journal as it stood when the mark was clicked. Held so the fix is applied to the
     /// text it was computed from, even if typing has moved on behind the sheet.
-    let document: Document
+    let document: JulepKit.Document
     var id: Int { lineIndex }
 
-    init?(lineIndex: Int, document: Document) {
+    init?(lineIndex: Int, document: JulepKit.Document) {
         // Only this line was asked about, so only this line is analyzed. The neighbouring
         // blocks its date is checked against are still consulted -- see `analyze(_:lines:)`.
         guard let diagnostic = Diagnostics

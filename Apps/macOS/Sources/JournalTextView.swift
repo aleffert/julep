@@ -11,7 +11,7 @@ struct JournalTextView: NSViewRepresentable {
     var text: () -> String
     /// The journal, parsed. Owned by the workspace and spliced by `onEdit`, so the editor
     /// reads it rather than re-deriving one from the buffer on every keystroke.
-    var document: () -> Document
+    var document: () -> JulepKit.Document
     /// One edit, in the coordinates of the text before it. The workspace splices this into
     /// its document; nothing here writes a whole string back.
     var onEdit: (NSRange, String) -> Void
@@ -186,7 +186,7 @@ struct JournalTextView: NSViewRepresentable {
         let theme = Theme.standard(size: 14, lineSpacing: 4)
         lazy var highlighter = JournalHighlighter(theme: theme)
         var onDiagnosticClicked: (Int) -> Void
-        var document: () -> Document
+        var document: () -> JulepKit.Document
         var onEdit: (NSRange, String) -> Void
         var onResync: (String) -> Void = { _ in }
         let gutter = GutterView()
@@ -195,7 +195,7 @@ struct JournalTextView: NSViewRepresentable {
         private weak var scrollView: NSScrollView?
 
         init(
-            document: @escaping () -> Document,
+            document: @escaping () -> JulepKit.Document,
             onEdit: @escaping (NSRange, String) -> Void,
             onDiagnosticClicked: @escaping (Int) -> Void,
             search: SearchModel
