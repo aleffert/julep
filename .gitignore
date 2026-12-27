@@ -9,3 +9,5 @@ __pycache__/
 build/
 Julep-*.zip
 *private-key*
+# The App Store Connect key. Only the main checkout's is read; see Tools/app-store-key.sh.
+/credentials/
