@@ -215,6 +215,8 @@ description = "Archive the iOS app and upload it to TestFlight"
 depends = ["generate"]
 run = """
 set -euo pipefail
+# .github/workflows/testflight.yml runs this same task on a GitHub runner.
+#
 # Signs in with the App Store Connect key, not the account signed in to Xcode -- see
 # Tools/app-store-key.sh. The archive takes it too, for when -allowProvisioningUpdates
 # has to renew a profile.

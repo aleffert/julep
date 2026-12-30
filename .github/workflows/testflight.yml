@@ -1,0 +1,154 @@
+name: testflight
+
+# `mise run testflight` on a runner rather than at the desk: archive the iOS app, upload
+# it to App Store Connect. Run it from the Actions tab, or `gh workflow run testflight.yml`,
+# once the iOS build number in project.yml has moved on. It never runs on a push: every
+# upload spends a build number for good, and that should be decided, not merged.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Two uploads at once would both pass the build number check and race to spend it.
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # An explicit bash is what turns on pipefail. Without it a failing xcodebuild piped
+    # into anything is a passing step.
+    shell: bash
+
+jobs:
+  testflight:
+    # The Xcode 27 image. macos-latest is still Xcode 26.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      # The Xcode the desk builds with, not the image's default. Warnings are errors in
+      # this project, so another compiler is another build: its new warning fails here
+      # and nowhere else.
+      XCODE_APP: /Applications/Xcode_27.3.app
+      BUNDLE_ID: com.quipsoteric.julep
+      # mise.toml has an [env] and templated tasks, which mise won't load from a file it
+      # hasn't been told to trust. A fresh runner has been told nothing.
+      MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Nothing here pushes, so the token has no business staying in .git/config for
+          # the steps that build.
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version
+
+      # xcodegen at the version mise.toml pins, so the project generated here is the one
+      # the desk generates. And mise itself, to run the same tasks.
+      - uses: jdx/mise-action@v5
+        with:
+          # A cache restored into a release job is files someone else wrote, in the build.
+          cache: false
+
+      # Where Tools/app-store-key.sh looks, so the tasks run unchanged: the main checkout's
+      # credentials/. On a runner the workspace is the main checkout.
+      - name: Put the App Store Connect key in place
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!name}" ]; then
+              echo "$name is unset -- add it under Settings > Secrets and variables > Actions" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          mkdir -p credentials
+          printf '%s\n' "$ASC_KEY_P8" > credentials/app-store-key.p8
+          cat > credentials/app-store-key.properties <<EOF
+          JULEP_ASC_KEY_ID=$ASC_KEY_ID
+          JULEP_ASC_ISSUER_ID=$ASC_ISSUER_ID
+          JULEP_ASC_KEY_FILE=$GITHUB_WORKSPACE/credentials/app-store-key.p8
+          EOF
+
+      # TestFlight refuses a build number it has seen, but only once the upload arrives --
+      # after the archive, which is most of the run. Asked first, a forgotten bump (or a
+      # key that doesn't work) fails in seconds instead.
+      - name: Check the build number is new
+        run: |
+          mise run generate
+          # Resolved rather than read from project.yml, for the reason the tasks give, and
+          # for the app target alone: the scheme's settings start with the widget's.
+          settings=$(xcodebuild -project Julep.xcodeproj -target Julep-iOS \
+              -configuration Release -showBuildSettings 2>/dev/null)
+          # Reads to the end rather than stopping at the first match -- see publish-mac.
+          setting() {
+            echo "$settings" | awk -F' = ' -v key="$1" '$1 ~ "^ *" key "$" && !seen { print $2; seen = 1 }'
+          }
+          version=$(setting MARKETING_VERSION)
+          build=$(setting CURRENT_PROJECT_VERSION)
+          bundle=$(setting PRODUCT_BUNDLE_IDENTIFIER)
+          if [ "$bundle" != "$BUNDLE_ID" ]; then
+            echo "Julep-iOS builds $bundle, but this workflow uploads $BUNDLE_ID" >&2
+            exit 1
+          fi
+          echo "JULEP_VERSION=$version" >> "$GITHUB_ENV"
+          echo "JULEP_BUILD=$build" >> "$GITHUB_ENV"
+
+          . Tools/app-store-key.sh
+          python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \
+              --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" \
+              next-build "$BUNDLE_ID" "$build"
+
+      - name: Archive and upload
+        run: |
+          # What can sign before the archive, so the cleanup can tell what the archive added.
+          # On a fresh runner that is nothing at all, which grep calls a failure.
+          security find-identity -p codesigning | { grep -oE '[0-9A-F]{40}' || true; } | sort -u \
+              > "$RUNNER_TEMP/identities-before"
+          mise run testflight
+
+      - name: Summary
+        run: |
+          echo "Uploaded Julep $JULEP_VERSION ($JULEP_BUILD) from \`${GITHUB_SHA::7}\`." \
+              "App Store Connect processes it before TestFlight shows it." >> "$GITHUB_STEP_SUMMARY"
+
+      # The runner holds none of the team's private keys, so the archive's automatic
+      # signing made an Apple Development certificate for it, and the key to it is about
+      # to go with the runner. Left alone, one certificate per run piles up on the team
+      # until Apple won't issue another. Whatever happened above, the ones whose keys
+      # appeared in this keychain during the run are revoked -- those, and nothing else.
+      - name: Revoke the signing certificate this run made
+        if: always()
+        run: |
+          if [ ! -f "$RUNNER_TEMP/identities-before" ] || [ ! -f credentials/app-store-key.properties ]; then
+            echo "the archive never started"
+            exit 0
+          fi
+          security find-identity -p codesigning | { grep -oE '[0-9A-F]{40}' || true; } | sort -u \
+              > "$RUNNER_TEMP/identities-after"
+          made=$(comm -13 "$RUNNER_TEMP/identities-before" "$RUNNER_TEMP/identities-after")
+          if [ -z "$made" ]; then
+            echo "no signing certificate was made"
+            exit 0
+          fi
+
+          . Tools/app-store-key.sh
+          # Unquoted on purpose: one fingerprint per word.
+          # shellcheck disable=SC2086
+          python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \
+              --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" \
+              revoke $made
+
+      # The runner is thrown away anyway. This is for whatever outlives it, like a step
+      # added later that uploads the workspace.
+      - name: Remove the key
+        if: always()
+        run: rm -rf credentials
