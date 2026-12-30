@@ -63,7 +63,7 @@ jobs:
           echo "TestFlight builds come from main, and the build number is committed there -- run this on main, not $GITHUB_REF_NAME" >&2
           exit 1
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # main as it is now, not as it was when the run was queued: a run that waited on
           # another starts from the build number that one committed.
@@ -220,7 +220,7 @@ jobs:
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: main
 
