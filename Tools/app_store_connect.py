@@ -9,11 +9,6 @@ before and is thrown away afterwards:
       counts every upload, expired and still processing alike: TestFlight refuses any
       number it has seen, and only says so once the upload arrives, after the archive.
 
-  upload-age BUNDLE_ID
-      Prints how many whole days ago the newest iOS build was uploaded, or nothing if
-      there is none. Every upload counts, whatever became of it, so this is the time since
-      anything last went up -- which is what a schedule keyed to it should measure.
-
   revoke [--dry-run] SHA1...
       Revokes the team's development certificates with these SHA-1 fingerprints. A runner
       has none of the team's private keys, so the archive's automatic signing makes a new
@@ -40,7 +35,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import datetime
 import hashlib
 import json
 import subprocess
@@ -162,20 +156,6 @@ def highest_build(client: Client, bundle_id: str) -> int:
     return 0
 
 
-def upload_age(client: Client, bundle_id: str) -> int:
-    uploaded = [
-        # Apple writes an offset, like 2026-12-27T13:42:03-08:00. The replace is for a
-        # bare Z, which fromisoformat only reads from Python 3.11.
-        datetime.datetime.fromisoformat(b["attributes"]["uploadedDate"].replace("Z", "+00:00"))
-        for b in ios_builds(client, bundle_id, "uploadedDate")
-        if b["attributes"].get("uploadedDate")
-    ]
-    if uploaded:
-        now = datetime.datetime.now(datetime.timezone.utc)
-        print((now - max(uploaded)).days)
-    return 0
-
-
 def certificates(client: Client):
     """The team's certificates, each with the SHA-1 the keychain names its identity by."""
     for cert in client.all(
@@ -219,9 +199,6 @@ def main() -> int:
     highest = commands.add_parser("highest-build")
     highest.add_argument("bundle_id")
 
-    age = commands.add_parser("upload-age")
-    age.add_argument("bundle_id")
-
     cleanup = commands.add_parser("revoke")
     cleanup.add_argument("--dry-run", action="store_true")
     cleanup.add_argument("fingerprints", nargs="+")
@@ -230,8 +207,6 @@ def main() -> int:
     client = Client(token(args.key_file, args.key_id, args.issuer))
     if args.command == "highest-build":
         return highest_build(client, args.bundle_id)
-    if args.command == "upload-age":
-        return upload_age(client, args.bundle_id)
     return revoke(client, args.fingerprints, args.dry_run)
 
 
