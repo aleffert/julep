@@ -9,6 +9,11 @@ before and is thrown away afterwards:
       counts every upload, expired and still processing alike: TestFlight refuses any
       number it has seen, and only says so once the upload arrives, after the archive.
 
+  upload-age BUNDLE_ID
+      Prints how many whole days ago the newest iOS build was uploaded, or nothing if
+      there is none. Every upload counts, whatever became of it, so this is the time since
+      anything last went up -- which is what a schedule keyed to it should measure.
+
   revoke [--dry-run] SHA1...
       Revokes the team's development certificates with these SHA-1 fingerprints. A runner
       has none of the team's private keys, so the archive's automatic signing makes a new
@@ -35,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import subprocess
@@ -124,7 +130,7 @@ class Client:
             page = self.request("GET", following)
 
 
-def highest_build(client: Client, bundle_id: str) -> int:
+def ios_builds(client: Client, bundle_id: str, fields: str) -> list[dict]:
     # The filter is not trusted to be exact: the widget's id has the app's as a prefix.
     apps = [
         app
@@ -132,23 +138,41 @@ def highest_build(client: Client, bundle_id: str) -> int:
         if app["attributes"]["bundleId"] == bundle_id
     ]
     if not apps:
-        print(f"App Store Connect has no app with the bundle id {bundle_id}", file=sys.stderr)
-        return 1
+        sys.exit(f"App Store Connect has no app with the bundle id {bundle_id}")
 
     # IOS only: the app record can carry other platforms, whose builds count separately.
-    builds = client.all(
-        "/v1/builds",
-        {
-            "filter[app]": apps[0]["id"],
-            "filter[preReleaseVersion.platform]": "IOS",
-            "fields[builds]": "version",
-        },
+    return list(
+        client.all(
+            "/v1/builds",
+            {
+                "filter[app]": apps[0]["id"],
+                "filter[preReleaseVersion.platform]": "IOS",
+                "fields[builds]": fields,
+            },
+        )
     )
-    seen = [b["attributes"]["version"] for b in builds]
+
+
+def highest_build(client: Client, bundle_id: str) -> int:
+    seen = [b["attributes"]["version"] for b in ios_builds(client, bundle_id, "version")]
     odd = [n for n in seen if not n.isdigit()]
     if odd:
         print(f"ignoring build numbers that aren't integers: {', '.join(odd)}", file=sys.stderr)
     print(max((int(n) for n in seen if n.isdigit()), default=0))
+    return 0
+
+
+def upload_age(client: Client, bundle_id: str) -> int:
+    uploaded = [
+        # Apple writes an offset, like 2026-12-27T13:42:03-08:00. The replace is for a
+        # bare Z, which fromisoformat only reads from Python 3.11.
+        datetime.datetime.fromisoformat(b["attributes"]["uploadedDate"].replace("Z", "+00:00"))
+        for b in ios_builds(client, bundle_id, "uploadedDate")
+        if b["attributes"].get("uploadedDate")
+    ]
+    if uploaded:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        print((now - max(uploaded)).days)
     return 0
 
 
@@ -195,6 +219,9 @@ def main() -> int:
     highest = commands.add_parser("highest-build")
     highest.add_argument("bundle_id")
 
+    age = commands.add_parser("upload-age")
+    age.add_argument("bundle_id")
+
     cleanup = commands.add_parser("revoke")
     cleanup.add_argument("--dry-run", action="store_true")
     cleanup.add_argument("fingerprints", nargs="+")
@@ -203,6 +230,8 @@ def main() -> int:
     client = Client(token(args.key_file, args.key_id, args.issuer))
     if args.command == "highest-build":
         return highest_build(client, args.bundle_id)
+    if args.command == "upload-age":
+        return upload_age(client, args.bundle_id)
     return revoke(client, args.fingerprints, args.dry_run)
 
 

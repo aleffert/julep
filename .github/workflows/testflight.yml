@@ -2,14 +2,26 @@ name: testflight
 
 # `mise run testflight` on a runner rather than at the desk, with the build number taken
 # care of: the next one is chosen, archived and uploaded, and once App Store Connect has
-# the build, committed to main as "iOS build N". Run it from the Actions tab, or
-# `gh workflow run testflight.yml`. It never runs on a push: every upload spends a build
-# number for good, and that should be decided, not merged.
+# the build, committed to main as "iOS build N".
+#
+# It runs on its own every 80 days, counted from the last iOS upload however that was
+# made: TestFlight builds expire after 90, so the next is up before the last goes. Run
+# from the Actions tab, or `gh workflow run testflight.yml`, it uploads at once. It never
+# runs on a push: every upload spends a build number for good, and that should be
+# decided, not merged.
 on:
   workflow_dispatch:
+  # Every day, but only to ask whether a build is due -- see the due job. Cron can't count
+  # 80 days, and counting from the last upload is the better clock anyway: an upload by
+  # hand restarts it. Off the hour, when GitHub's scheduler is least behind.
+  schedule:
+    - cron: "37 15 * * *"
 
 permissions:
   contents: read
+
+env:
+  BUNDLE_ID: com.quipsoteric.julep
 
 # One at a time, start to finish. A second run waits for the first one's commit, so the
 # number it starts from is the one the first run just used.
@@ -24,10 +36,86 @@ defaults:
     shell: bash
 
 jobs:
+  # Whether to upload. Started by hand, always; on the schedule, once the newest iOS build
+  # is EVERY_DAYS old. On Linux, which is quick to start, because on most days this is the
+  # whole run.
+  due:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      due: ${{ steps.age.outputs.due }}
+    env:
+      EVERY_DAYS: 80
+
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'schedule'
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Put the App Store Connect key in place
+        if: github.event_name == 'schedule'
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: sh Tools/put-app-store-key.sh
+
+      - name: Is a build due
+        id: age
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "started by hand, so due now"
+            echo "due=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          . Tools/app-store-key.sh
+          age=$(python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \
+              --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" \
+              upload-age "$BUNDLE_ID")
+          if [ -z "$age" ]; then
+            message="App Store Connect has no iOS build yet, so one is due."
+            due=true
+          elif [ "$age" -ge "$EVERY_DAYS" ]; then
+            message="The last iOS upload was $age days ago, so the next is due (every $EVERY_DAYS)."
+            due=true
+          else
+            message="The last iOS upload was $age days ago; the next is due in $(( EVERY_DAYS - age ))."
+            due=false
+          fi
+          echo "$message" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+
+      - name: Remove the key
+        if: always()
+        run: rm -rf credentials
+
+  # GitHub turns off a public repository's schedule after 60 days without activity, and 80
+  # days between upload commits is longer than that -- left alone, the schedule would stop
+  # before it ever uploaded. Re-enabling the workflow through the API on each scheduled
+  # run keeps it on, without commits made only to look busy. The approach is
+  # liskin/gh-workflow-keepalive's, minus the dependency. Its own job, because it is the
+  # only one that may change the repository's workflows.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Keep the schedule on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --silent -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/testflight.yml/enable"
+
   # Everything that builds. This job runs code from xcodegen, Swift packages and the
   # toolchain, so it can read the repository and nothing more -- the push is in a job of
   # its own, below, which runs nothing but git.
   upload:
+    needs: due
+    if: needs.due.outputs.due == 'true'
     # The Xcode 27 image. macos-latest is still Xcode 26.
     runs-on: xcode-27
     timeout-minutes: 45
@@ -41,7 +129,6 @@ jobs:
       # this project, so another compiler is another build: its new warning fails here
       # and nowhere else.
       XCODE_APP: /Applications/Xcode_27.3.app
-      BUNDLE_ID: com.quipsoteric.julep
       # mise.toml has an [env] and templated tasks, which mise won't load from a file it
       # hasn't been told to trust. A fresh runner has been told nothing.
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
@@ -74,28 +161,12 @@ jobs:
           # A cache restored into a release job is files someone else wrote, in the build.
           cache: false
 
-      # Where Tools/app-store-key.sh looks, so the tasks run unchanged: the main checkout's
-      # credentials/. On a runner the workspace is the main checkout.
       - name: Put the App Store Connect key in place
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-        run: |
-          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
-            if [ -z "${!name}" ]; then
-              echo "$name is unset -- add it under Settings > Secrets and variables > Actions" >&2
-              exit 1
-            fi
-          done
-          umask 077
-          mkdir -p credentials
-          printf '%s\n' "$ASC_KEY_P8" > credentials/app-store-key.p8
-          cat > credentials/app-store-key.properties <<EOF
-          JULEP_ASC_KEY_ID=$ASC_KEY_ID
-          JULEP_ASC_ISSUER_ID=$ASC_ISSUER_ID
-          JULEP_ASC_KEY_FILE=$GITHUB_WORKSPACE/credentials/app-store-key.p8
-          EOF
+        run: sh Tools/put-app-store-key.sh
 
       # One past both the number in project.yml and every number App Store Connect has
       # seen. Either can be ahead of the other: an upload whose commit never landed leaves
