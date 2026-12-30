@@ -1,16 +1,18 @@
 name: testflight
 
-# `mise run testflight` on a runner rather than at the desk: archive the iOS app, upload
-# it to App Store Connect. Run it from the Actions tab, or `gh workflow run testflight.yml`,
-# once the iOS build number in project.yml has moved on. It never runs on a push: every
-# upload spends a build number for good, and that should be decided, not merged.
+# `mise run testflight` on a runner rather than at the desk, with the build number taken
+# care of: the next one is chosen, archived and uploaded, and once App Store Connect has
+# the build, committed to main as "iOS build N". Run it from the Actions tab, or
+# `gh workflow run testflight.yml`. It never runs on a push: every upload spends a build
+# number for good, and that should be decided, not merged.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Two uploads at once would both pass the build number check and race to spend it.
+# One at a time, start to finish. A second run waits for the first one's commit, so the
+# number it starts from is the one the first run just used.
 concurrency:
   group: testflight
   cancel-in-progress: false
@@ -22,10 +24,18 @@ defaults:
     shell: bash
 
 jobs:
-  testflight:
+  # Everything that builds. This job runs code from xcodegen, Swift packages and the
+  # toolchain, so it can read the repository and nothing more -- the push is in a job of
+  # its own, below, which runs nothing but git.
+  upload:
     # The Xcode 27 image. macos-latest is still Xcode 26.
     runs-on: xcode-27
     timeout-minutes: 45
+    outputs:
+      version: ${{ steps.number.outputs.version }}
+      build: ${{ steps.number.outputs.build }}
+      built: ${{ steps.number.outputs.built }}
+      uploaded: ${{ steps.upload.outputs.uploaded }}
     env:
       # The Xcode the desk builds with, not the image's default. Warnings are errors in
       # this project, so another compiler is another build: its new warning fails here
@@ -37,10 +47,19 @@ jobs:
       MISE_TRUSTED_CONFIG_PATHS: ${{ github.workspace }}
 
     steps:
+      # The build number goes back to main, so it is main that gets built.
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "TestFlight builds come from main, and the build number is committed there -- run this on main, not $GITHUB_REF_NAME" >&2
+          exit 1
+
       - uses: actions/checkout@v4
         with:
-          # Nothing here pushes, so the token has no business staying in .git/config for
-          # the steps that build.
+          # main as it is now, not as it was when the run was queued: a run that waited on
+          # another starts from the build number that one committed.
+          ref: main
+          # This job never pushes, so the token has no business in .git/config.
           persist-credentials: false
 
       - name: Select Xcode
@@ -78,47 +97,82 @@ jobs:
           JULEP_ASC_KEY_FILE=$GITHUB_WORKSPACE/credentials/app-store-key.p8
           EOF
 
-      # TestFlight refuses a build number it has seen, but only once the upload arrives --
-      # after the archive, which is most of the run. Asked first, a forgotten bump (or a
-      # key that doesn't work) fails in seconds instead.
-      - name: Check the build number is new
+      # One past both the number in project.yml and every number App Store Connect has
+      # seen. Either can be ahead of the other: an upload whose commit never landed leaves
+      # the file behind, and a build Apple was sent a moment ago may not be listed yet.
+      # TestFlight refuses a number it has seen -- but only once the upload arrives,
+      # after the archive -- so it is settled here, before the archive starts.
+      - name: Choose the build number
+        id: number
         run: |
-          mise run generate
-          # Resolved rather than read from project.yml, for the reason the tasks give, and
-          # for the app target alone: the scheme's settings start with the widget's.
-          settings=$(xcodebuild -project Julep.xcodeproj -target Julep-iOS \
-              -configuration Release -showBuildSettings 2>/dev/null)
+          # Resolved rather than read from project.yml, for the reason the tasks give.
+          settings() {
+            xcodebuild -project Julep.xcodeproj -target "$1" -configuration Release \
+                -showBuildSettings 2>/dev/null
+          }
           # Reads to the end rather than stopping at the first match -- see publish-mac.
           setting() {
-            echo "$settings" | awk -F' = ' -v key="$1" '$1 ~ "^ *" key "$" && !seen { print $2; seen = 1 }'
+            echo "$1" | awk -F' = ' -v key="$2" '$1 ~ "^ *" key "$" && !seen { print $2; seen = 1 }'
           }
-          version=$(setting MARKETING_VERSION)
-          build=$(setting CURRENT_PROJECT_VERSION)
-          bundle=$(setting PRODUCT_BUNDLE_IDENTIFIER)
+          mise run generate
+          ios=$(settings Julep-iOS)
+          bundle=$(setting "$ios" PRODUCT_BUNDLE_IDENTIFIER)
           if [ "$bundle" != "$BUNDLE_ID" ]; then
             echo "Julep-iOS builds $bundle, but this workflow uploads $BUNDLE_ID" >&2
             exit 1
           fi
-          echo "JULEP_VERSION=$version" >> "$GITHUB_ENV"
-          echo "JULEP_BUILD=$build" >> "$GITHUB_ENV"
+          current=$(setting "$ios" CURRENT_PROJECT_VERSION)
 
           . Tools/app-store-key.sh
-          python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \
+          highest=$(python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \
               --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" \
-              next-build "$BUNDLE_ID" "$build"
+              highest-build "$BUNDLE_ID")
+          build=$(( (highest > current ? highest : current) + 1 ))
+          echo "project.yml has $current, App Store Connect has seen up to $highest: building $build"
+
+          sh Tools/raise-ios-build.sh "$build"
+          # The app and its widget have to agree or the upload is refused, and the edit
+          # has to have landed where the targets read it. Both checked, after the edit,
+          # before anything is spent.
+          mise run generate
+          ios=$(settings Julep-iOS)
+          widget=$(settings Julep-iOSWidget)
+          for resolved in "$(setting "$ios" CURRENT_PROJECT_VERSION)" "$(setting "$widget" CURRENT_PROJECT_VERSION)"; do
+            if [ "$resolved" != "$build" ]; then
+              echo "the app and its widget resolve to builds $(setting "$ios" CURRENT_PROJECT_VERSION) and" \
+                  "$(setting "$widget" CURRENT_PROJECT_VERSION) after raising project.yml to $build" >&2
+              exit 1
+            fi
+          done
+
+          {
+            echo "version=$(setting "$ios" MARKETING_VERSION)"
+            echo "build=$build"
+            echo "built=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Archive and upload
+        id: upload
         run: |
           # What can sign before the archive, so the cleanup can tell what the archive added.
           # On a fresh runner that is nothing at all, which grep calls a failure.
           security find-identity -p codesigning | { grep -oE '[0-9A-F]{40}' || true; } | sort -u \
               > "$RUNNER_TEMP/identities-before"
           mise run testflight
+          # The number is spent from here on, whatever happens to the rest of this job, so
+          # this is what decides whether it gets committed.
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
 
       - name: Summary
+        env:
+          VERSION: ${{ steps.number.outputs.version }}
+          BUILD: ${{ steps.number.outputs.build }}
+          BUILT: ${{ steps.number.outputs.built }}
         run: |
-          echo "Uploaded Julep $JULEP_VERSION ($JULEP_BUILD) from \`${GITHUB_SHA::7}\`." \
-              "App Store Connect processes it before TestFlight shows it." >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Uploaded Julep $VERSION ($BUILD) to TestFlight, built from \`${BUILT::7}\`."
+            echo "App Store Connect processes it before TestFlight shows it."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # The runner holds none of the team's private keys, so the archive's automatic
       # signing made an Apple Development certificate for it, and the key to it is about
@@ -152,3 +206,59 @@ jobs:
       - name: Remove the key
         if: always()
         run: rm -rf credentials
+
+  # The one job that can write to the repository, and it runs nothing but git and the
+  # one-line edit. It makes the same change the upload job built with, on main as it is
+  # now -- which is the commit that was built, unless someone pushed in the meantime.
+  #
+  # It runs whenever the build reached App Store Connect, even if the upload job failed
+  # afterwards in its cleanup: from then on the number is spent, and main should say so.
+  commit:
+    needs: upload
+    if: always() && needs.upload.outputs.uploaded == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.upload.outputs.version }}
+      BUILD: ${{ needs.upload.outputs.build }}
+      BUILT: ${{ needs.upload.outputs.built }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Commit the build number to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Someone may push between the fetch and the push. Rather than rebase the bump
+          # onto what they pushed, which conflicts if they touched the same line, the edit
+          # is simply made again on the new main: it never lowers the number, so if theirs
+          # is this one or later there is nothing left to commit.
+          for _ in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard FETCH_HEAD
+            sh Tools/raise-ios-build.sh "$BUILD"
+            git add project.yml
+            if git diff --cached --quiet; then
+              echo "main already has iOS build $BUILD or later" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            git commit -q -F - <<EOF
+          iOS build $BUILD
+
+          Uploaded to TestFlight as $VERSION ($BUILD), built from ${BUILT::7} by
+          $RUN_URL
+          EOF
+            if git push origin HEAD:main; then
+              echo "main has iOS build $BUILD as \`$(git rev-parse --short HEAD)\`." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "couldn't push iOS build $BUILD to main" >&2
+          exit 1

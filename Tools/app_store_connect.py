@@ -4,10 +4,10 @@
 For the testflight workflow, which runs on a GitHub runner that has never seen this team
 before and is thrown away afterwards:
 
-  next-build BUNDLE_ID BUILD
-      Fails unless BUILD is above every iOS build App Store Connect already holds for the
-      app. TestFlight refuses a build number it has seen, but only once the upload
-      arrives, after the whole archive. This says so before the archive starts.
+  highest-build BUNDLE_ID
+      Prints the highest iOS build number App Store Connect holds for the app, or 0. It
+      counts every upload, expired and still processing alike: TestFlight refuses any
+      number it has seen, and only says so once the upload arrives, after the archive.
 
   revoke [--dry-run] SHA1...
       Revokes the team's development certificates with these SHA-1 fingerprints. A runner
@@ -24,7 +24,7 @@ it lives:
 
     . Tools/app-store-key.sh
     python3 Tools/app_store_connect.py --key-file "$app_store_key_file" \\
-        --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" next-build ...
+        --key-id "$app_store_key_id" --issuer "$app_store_key_issuer" highest-build ...
 
 The standard library only, and the openssl binary to sign the token. This runs with the
 team's key in reach, and so would any package it pulled in.
@@ -124,7 +124,7 @@ class Client:
             page = self.request("GET", following)
 
 
-def next_build(client: Client, bundle_id: str, build: str) -> int:
+def highest_build(client: Client, bundle_id: str) -> int:
     # The filter is not trusted to be exact: the widget's id has the app's as a prefix.
     apps = [
         app
@@ -145,21 +145,10 @@ def next_build(client: Client, bundle_id: str, build: str) -> int:
         },
     )
     seen = [b["attributes"]["version"] for b in builds]
-    numbers = [int(n) for n in seen if n.isdigit()]
     odd = [n for n in seen if not n.isdigit()]
     if odd:
         print(f"ignoring build numbers that aren't integers: {', '.join(odd)}", file=sys.stderr)
-
-    highest = max(numbers, default=0)
-    if not build.isdigit() or int(build) <= highest:
-        print(
-            f"build {build} is not above {highest}, the highest iOS build App Store Connect "
-            f"holds for {bundle_id} -- bump CURRENT_PROJECT_VERSION in project.yml's "
-            f"iOSBuild group",
-            file=sys.stderr,
-        )
-        return 1
-    print(f"build {build} is new; the highest so far is {highest}")
+    print(max((int(n) for n in seen if n.isdigit()), default=0))
     return 0
 
 
@@ -203,9 +192,8 @@ def main() -> int:
     parser.add_argument("--issuer", required=True)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    check = commands.add_parser("next-build")
-    check.add_argument("bundle_id")
-    check.add_argument("build")
+    highest = commands.add_parser("highest-build")
+    highest.add_argument("bundle_id")
 
     cleanup = commands.add_parser("revoke")
     cleanup.add_argument("--dry-run", action="store_true")
@@ -213,8 +201,8 @@ def main() -> int:
 
     args = parser.parse_args()
     client = Client(token(args.key_file, args.key_id, args.issuer))
-    if args.command == "next-build":
-        return next_build(client, args.bundle_id, args.build)
+    if args.command == "highest-build":
+        return highest_build(client, args.bundle_id)
     return revoke(client, args.fingerprints, args.dry_run)
 
 
